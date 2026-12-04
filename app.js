@@ -549,6 +549,16 @@
         tools += checkbox('setRefunded', st, x, 'Remboursé', x.refunded, !refOk, refOk ? '' : (x.bought ? '' : 'Seulement sur une place achetée'));
       }
     }
+    if (ph === 'ouverte' && l.offered && l.subId === me && !x.occupant && !x.refunded) {
+      tools += '<button class="btn-small" data-act="ev" data-type="withdrawOffer" data-seat="' + esc(x.id) + '" data-match="' + mid + '" data-confirm="Retirer cette place des offres du match ?">Annuler mon offre</button>';
+    }
+    if (x.ticket && (me === x.occupant || me === l.subId)) {
+      tools += '<a class="btn-small" target="_blank" rel="noopener" href="https://drive.google.com/uc?export=download&amp;id=' + encodeURIComponent(x.ticket) + '">Télécharger le billet</a>';
+    } else if (!DEMO && CFG.driveClientId && ph === 'ouverte' && me === l.subId && x.occupant && !x.ticket) {
+      tools += '<form class="inline-form" data-form="ticket" data-match="' + mid + '" data-seat="' + esc(x.id) + '" data-recipient="' + esc(x.occupant) + '">' +
+        '<label>Billet (PDF ou image, 5 Mo max.) <input type="file" name="ticket" accept="application/pdf,image/jpeg,image/png" required></label>' +
+        '<label>Adresse Google de ' + esc(nameOf(x.occupant)) + ' <input type="email" name="email" required></label><button class="btn-small">Partager le billet</button></form>';
+    }
     var take = '';
     if (ph === 'ouverte' && !x.occupant && !x.refunded) {
       take = '<form class="inline-form" data-form="take" data-match="' + mid + '" data-seat="' + esc(x.id) + '">' +
@@ -655,18 +665,27 @@
     });
     if (!any) html += '<div class="card empty">Tu n\'as déclaré de places sur aucun match à venir.</div>';
 
-    var owed = [];
+    var groups = new Map();
+    var due = 0;
     states.forEach(function (st) {
-      R.debts(st).forEach(function (d) { if (d.creditorId === me && !d.provisional) owed.push({ d: d, st: st }); });
+      R.debts(st).forEach(function (d) {
+        if (d.creditorId !== me || d.provisional || d.paid) return;
+        var name = nameOf(d.debtorId);
+        var key = R.normalizeName(name) || d.debtorId;
+        if (!groups.has(key)) groups.set(key, { name: name, amount: 0, rows: [] });
+        var group = groups.get(key);
+        group.amount += d.amount;
+        due += d.amount;
+        var seat = st.seats.find(function (s) { return s.id === d.seatId; });
+        group.rows.push('<div class="row"><small class="grow">' + esc(st.match.opponent) + ' · ' + esc(R.formatDateFr(st.match.date)) + '</small><span>' + d.amount + ' €</span>' +
+          checkbox('setPaid', st, seat, 'Payé', false, false, '') + '</div>');
+      });
     });
-    owed.sort(function (a, b) { return (a.d.paid - b.d.paid); });
-    var due = owed.filter(function (o) { return !o.d.paid; }).length * R.PRICE;
     html += '<div class="section-title"><h2>Qui me doit quoi</h2><small>' + due + ' € à recevoir</small></div><section class="card">';
-    html += owed.length ? owed.map(function (o) {
-      var x = o.st.seats.find(function (s) { return s.id === o.d.seatId; });
-      return '<div class="row"><div class="grow"><b>' + esc(nameOf(o.d.debtorId)) + '</b><br><small>' + esc(o.st.match.opponent) + ' · ' + esc(R.formatDateFr(o.st.match.date)) + '</small></div>' +
-        '<span class="amount">' + R.PRICE + ' €</span>' + checkbox('setPaid', o.st, x, 'Payé', x.paid, false, '') + '</div>';
-    }).join('') : '<p class="empty">Personne ne te doit rien pour l\'instant.</p>';
+    groups.forEach(function (group) {
+      html += '<section><div class="buyer-head"><strong>' + esc(group.name) + '</strong><span class="amount">' + group.amount + ' €</span></div>' + group.rows.join('') + '</section>';
+    });
+    if (!groups.size) html += '<p class="empty">Personne ne te doit rien.</p>';
     if (!member(me).payLink) html += '<p class="notice warn">Ajoute ton lien Lydia ou Wero dans l\'onglet <a href="#/moi">Moi</a> pour être payé plus vite.</p>';
     return html + '</section>';
   }
@@ -774,6 +793,18 @@
     if (!f) return;
     e.preventDefault();
     var kind = f.dataset.form;
+    if (kind === 'ticket') {
+      var owner = me;
+      var action = { type: 'attachTicket', matchId: f.dataset.match, seatId: f.dataset.seat, target: f.dataset.recipient, by: owner };
+      var file = f.elements.ticket.files[0];
+      var email = f.elements.email.value.trim();
+      var button = f.querySelector('button');
+      button.disabled = true;
+      window.shareRedStarTicket(CFG.driveClientId, file, email, function (id) {
+        return send([Object.assign(action, { value: id })], 'Billet disponible.');
+      }).catch(function (err) { toast(err.message, true); }).finally(function () { button.disabled = false; });
+      return;
+    }
     var fd = new FormData(f);
     var mid = f.dataset.match;
     if (kind === 'declare') {
@@ -823,7 +854,7 @@
   // ---------- Mode démo (sans serveur) ----------
 
   function demoBackend() {
-    var MATCH_EVENT_TYPES = ['register', 'unregister', 'declare', 'addGuest', 'addBought', 'addBoughtSeats', 'confirm', 'unconfirm', 'setAbsent', 'move', 'takeSeat', 'setBought', 'setPaid', 'setRefunded'];
+    var MATCH_EVENT_TYPES = ['register', 'unregister', 'declare', 'addGuest', 'addBought', 'addBoughtSeats', 'confirm', 'unconfirm', 'setAbsent', 'move', 'takeSeat', 'setBought', 'setPaid', 'setRefunded', 'withdrawOffer'];
     function read() {
       try { return JSON.parse(localStorage.getItem(KEY_DEMO_DB)); } catch (e) { return null; }
     }

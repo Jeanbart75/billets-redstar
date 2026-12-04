@@ -147,6 +147,7 @@
       extra: {},         // abonnéId -> places achetées pour d'autres (0 à 4) ; sa place d'abonné est en plus
       pins: {},          // personneId -> { subId, ts, order } : déplacement manuel
       alloc: null,       // répartition calculée (avant l'ouverture)
+      withdrawnCounts: Object.create(null),
       seats: [],         // places figées (après l'ouverture)
       waitlist: [],      // liste d'attente figée (après l'ouverture)
       replacements: [],  // historique des remplacements (après l'ouverture)
@@ -306,6 +307,7 @@
     var fromPaid = seat.paid && from !== seat.subId && !seat.season;
     seat.own = false;
     var next = st.waitlist.length ? st.waitlist.shift() : null;
+    delete seat.ticket;
     seat.occupant = next;
     seat.personal = false;
     seat.paid = false;
@@ -384,7 +386,7 @@
 
   function pushBoughtSeat(st, host, occupant, ev) {
     var seat = {
-      id: host + ':' + (seatsOfSub(st, host).length + 1), subId: host, occupant: occupant, own: false, season: false,
+      id: host + ':' + (seatsOfSub(st, host).length + (st.withdrawnCounts[host] || 0) + 1), subId: host, occupant: occupant, own: false, season: false,
       personal: !!occupant, added: true, since: ev.ts, bought: true, paid: false, refunded: false
     };
     st.seats.push(seat);
@@ -602,6 +604,22 @@
         return null;
       }
 
+      case 'attachTicket':
+        seat = seatById(st, ev.seatId);
+        if (!seat || seat.subId !== ev.by || !seat.occupant || seat.occupant !== ev.target || seat.refunded) return 'La place a changé de destinataire.';
+        if (seat.ticket) return 'Un billet est déjà disponible pour cette place.';
+        if (!/^[a-zA-Z0-9_-]{10,200}$/.test(String(ev.value))) return 'Fichier Drive invalide.';
+        seat.ticket = ev.value;
+        return null;
+
+      case 'withdrawOffer':
+        seat = seatById(st, ev.seatId);
+        if (!seat || !seat.added || isSub(st, seat.subId) || seat.subId !== ev.by) return 'Seul le propriétaire peut retirer son offre.';
+        if (seat.occupant || seat.refunded) return 'Seule une place libre peut être retirée.';
+        st.seats.splice(st.seats.indexOf(seat), 1);
+        st.withdrawnCounts[seat.subId] = (st.withdrawnCounts[seat.subId] || 0) + 1;
+        return null;
+
       case 'setBought':
         seat = seatById(st, ev.seatId);
         if (!seat) return 'Place introuvable.';
@@ -642,6 +660,7 @@
       st.waitlist.unshift(seat.occupant);
       st.replacements.push({ ts: ev.ts, seatId: seat.id, subId: subId, fromId: seat.occupant, toId: subId, bought: false, season: true, fromPaid: false, reason: 'retour-abonne' });
     }
+    delete seat.ticket;
     seat.occupant = subId;
     seat.own = true;
     seat.personal = false;
