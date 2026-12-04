@@ -94,6 +94,7 @@ function doPost(e) {
     var lock = LockService.getScriptLock();
     lock.waitLock(20000);
     try {
+      if (body.ticketOp) return personalTickets_(body);
       var data = loadData_();
       for (var i = 0; i < actions.length; i++) {
         var err = handleAction_(actions[i], data);
@@ -362,4 +363,90 @@ function parisToMs_(dateStr, timeStr) {
 function lastSundayUtc_(year, month) {
   var last = new Date(Date.UTC(year, month + 1, 0));
   return Date.UTC(year, month, last.getUTCDate() - last.getUTCDay(), 1, 0);
+}
+
+// Les invitations sont délivrées par un éditeur du classeur, jamais par la Web App.
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Billets Red Star')
+    .addItem('Créer une invitation pour la ligne sélectionnée', 'inviteSelectedMember')
+    .addToUi();
+}
+
+function inviteSelectedMember() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var range = ss.getActiveRange();
+  var ui = SpreadsheetApp.getUi();
+  if (range.getSheet().getName() !== SHEET_MEMBERS || range.getRow() < 2 || range.getNumRows() !== 1) {
+    ui.alert('Sélectionne la ligne de la personne dans Membres.');
+    return;
+  }
+  var values = range.getSheet().getRange(range.getRow(), 1, 1, 2).getValues()[0];
+  var id = String(values[0]).trim();
+  if (!id || !values[1]) { ui.alert('Sélectionne un membre avec un identifiant et un prénom.'); return; }
+  if (ui.alert('Invitation pour ' + values[1], 'Créer un lien personnel ? Tout lien précédent pour cette personne sera désactivé.', ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+  var token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+  PropertiesService.getScriptProperties().setProperty('invite:' + id, ticketDigest_(token));
+  var link = 'https://jeanbart75.github.io/billets-redstar/#/invitation/' + encodeURIComponent(id) + '/' + token;
+  ui.prompt('Invitation privée pour ' + values[1], 'Copie ce lien et envoie-le en privé sur WhatsApp :\n\n' + link, ui.ButtonSet.OK);
+}
+
+function ticketDigest_(text) {
+  return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text));
+}
+
+function personalTickets_(b) {
+  var props = PropertiesService.getScriptProperties();
+  if (typeof b.member !== 'string' || typeof b.token !== 'string' || !/^[a-f0-9]{64}$/.test(b.token) ||
+      props.getProperty('invite:' + b.member) !== ticketDigest_(b.token)) throw new Error('Ouvre ton invitation personnelle pour accéder aux billets.');
+  if (b.ticketOp === 'verify') return { member: b.member };
+  var data = loadData_();
+  var states = Object.create(null);
+  function current(matchId, seatId) {
+    var m = findById_(data.matches, matchId);
+    if (!m) return null;
+    if (!states[matchId]) states[matchId] = RedStarRules.buildMatchState(m, data.members, data.events, data.now);
+    return states[matchId].seats.find(function (s) { return s.id === seatId; });
+  }
+  function matchesSeat(record, seat) {
+    return seat && !seat.refunded && seat.occupant === record.recipient && seat.subId === record.owner && seat.since === record.since;
+  }
+  if (b.ticketOp === 'list') {
+    var entries = props.getProperties();
+    var items = [];
+    Object.keys(entries).forEach(function (key) {
+      if (key.indexOf('ticket:') !== 0) return;
+      var r = JSON.parse(entries[key]);
+      if ((r.recipient === b.member || r.owner === b.member) && matchesSeat(r, current(r.match, r.seat))) {
+        items.push({ match: r.match, seat: r.seat, recipient: r.recipient, owner: r.owner });
+      }
+    });
+    return { items: items };
+  }
+  var seat = current(b.match, b.seat);
+  if (!seat || !seat.occupant || seat.refunded) throw new Error('Cette place est indisponible.');
+  var key = 'ticket:' + ticketDigest_(JSON.stringify([b.match, b.seat]));
+  var stored = props.getProperty(key);
+  var record = stored && JSON.parse(stored);
+  if (b.ticketOp === 'download') {
+    if (!record || record.recipient !== b.member || !matchesSeat(record, seat)) throw new Error('Ce billet est indisponible.');
+    var blob = DriveApp.getFileById(record.file).getBlob();
+    return { content: Utilities.base64Encode(blob.getBytes()), type: record.type };
+  }
+  if (b.ticketOp !== 'upload' || seat.subId !== b.member || seat.occupant !== b.recipient ||
+      RedStarRules.phase(states[b.match]) !== 'ouverte') throw new Error('Dépôt impossible pour cette place.');
+  if (record && matchesSeat(record, seat)) throw new Error('Un billet est déjà déposé pour cette place.');
+  var signatures = { 'application/pdf': 'JVBERi0', 'image/png': 'iVBORw0KGgo', 'image/jpeg': '/9j/' };
+  if (!Object.prototype.hasOwnProperty.call(signatures, b.type) || typeof b.content !== 'string' ||
+      b.content.length > 6666668 || b.content.indexOf(signatures[b.type]) !== 0) throw new Error('Choisis un PDF, un PNG ou un JPEG de 5 Mo maximum.');
+  var bytes = Utilities.base64Decode(b.content);
+  if (bytes.length > 5000000) throw new Error('Le billet dépasse 5 Mo.');
+  var extension = { 'application/pdf': 'pdf', 'image/png': 'png', 'image/jpeg': 'jpg' }[b.type];
+  var file = DriveApp.createFile(Utilities.newBlob(bytes, b.type, 'RedStar-' + b.match + '-' + b.seat + '.' + extension));
+  try {
+    props.setProperty(key, JSON.stringify({ match: b.match, seat: b.seat, recipient: seat.occupant, owner: seat.subId, since: seat.since, file: file.getId(), type: b.type }));
+  } catch (error) {
+    file.setTrashed(true);
+    throw error;
+  }
+  return { available: true };
 }

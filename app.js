@@ -115,6 +115,7 @@
       var json = JSON.stringify([res.data.members, res.data.matches, res.data.events]);
       setData(res.data);
       if (json !== lastJson || !silent) { lastJson = json; render(); }
+      if (route().name !== 'invitation' && (!silent || route().name === 'billets')) refreshTickets();
     }).catch(function (e) {
       if (!data) $app.innerHTML = '<div class="card"><h2>Impossible de charger</h2><p>' + esc(e.message) + '</p><p class="muted">Vérifie ta connexion puis touche le bouton d\'actualisation en haut à droite.</p></div>';
       else if (!silent) toast(e.message, true);
@@ -178,10 +179,73 @@
     return { name: p[0] || 'home', id: p[1] ? decodeURIComponent(p[1]) : null };
   }
 
+  var ticketItems = [];
+  var ticketLoaded = false;
+  var ticketError = '';
+  var ticketRequest = 0;
+  var openingInvite = false;
+
+  async function refreshTickets() {
+    var version = ++ticketRequest;
+    if (DEMO || !personalTickets.active(me)) return;
+    try {
+      var items = await personalTickets.list();
+      if (version !== ticketRequest) return;
+      ticketItems = items;
+      ticketLoaded = true;
+      ticketError = '';
+    } catch (error) {
+      if (version !== ticketRequest) return;
+      ticketError = error.message;
+    }
+    if (route().name === 'billets' || (route().name === 'm' && !document.querySelector('input[type=file]:valid'))) render();
+  }
+
+  async function openInvitation(id) {
+    if (openingInvite) return;
+    openingInvite = true;
+    try {
+      await personalTickets.accept(id, location.hash.split('/')[3]);
+      me = id;
+      localStorage.setItem(KEY_ME, me);
+      ticketItems = [];
+      ticketLoaded = false;
+      ticketError = '';
+      history.replaceState(null, '', '#/billets');
+      render();
+      await refreshTickets();
+    } catch (error) {
+      $app.innerHTML = '<section class="card"><h2>Invitation indisponible</h2><p>' + esc(error.message) + '</p><a href="#/">Retour aux matchs</a></section>';
+    } finally { openingInvite = false; }
+  }
+
+  function myTickets() {
+    var body = '';
+    if (!personalTickets.active(me)) body = '<p>Ouvre ton lien personnel reçu sur WhatsApp pour retrouver tes billets sur cet appareil.</p>';
+    else if (ticketError) body = '<p>' + esc(ticketError) + '</p>';
+    else if (!ticketLoaded) body = '<p>Chargement des billets…</p>';
+    else {
+      sortedMatches().forEach(function (m) {
+        ticketItems.filter(function (item) { return item.match === m.id && item.recipient === me; }).forEach(function (item) {
+          body += '<div class="row"><div class="grow"><b>Red Star – ' + esc(m.opponent) + '</b><br><small>' + esc(R.formatMatchWhen(m)) + '</small></div>' +
+            '<button class="btn-primary btn-small" data-act="download" data-match="' + esc(m.id) + '" data-seat="' + esc(item.seat) + '">Télécharger</button></div>';
+        });
+      });
+      if (!body) body = '<p>Aucun billet déposé pour toi pour le moment.</p>';
+    }
+    return '<section class="card"><h2>Mes billets</h2>' + body + '</section>';
+  }
+
   function render() {
     if (!data) return;
     if (me && !member(me)) { me = null; localStorage.removeItem(KEY_ME); }
     var r = route();
+    if (!DEMO && r.name === 'invitation') {
+      $tabs.hidden = true;
+      $app.textContent = 'Ouverture de ton invitation…';
+      openInvitation(r.id);
+      return;
+    }
     var scroll = window.scrollY;
     var keepScroll = render.lastRoute === location.hash;
     render.lastRoute = location.hash;
@@ -191,6 +255,7 @@
     });
     if (!me) $app.innerHTML = viewPicker();
     else if (r.name === 'm' && match(r.id)) $app.innerHTML = R.matchLocked(stateOf(match(r.id))) ? viewLocked(match(r.id)) : viewMatch(match(r.id));
+    else if (r.name === 'billets') $app.innerHTML = myTickets();
     else if (r.name === 'liste') $app.innerHTML = viewMyList();
     else if (r.name === 'dettes') $app.innerHTML = viewDebts();
     else if (r.name === 'moi') $app.innerHTML = viewMe();
@@ -554,10 +619,14 @@
     }
     if (x.ticket && (me === x.occupant || me === l.subId)) {
       tools += '<a class="btn-small" target="_blank" rel="noopener" href="https://drive.google.com/uc?export=download&amp;id=' + encodeURIComponent(x.ticket) + '">Télécharger le billet</a>';
-    } else if (!DEMO && CFG.driveClientId && ph === 'ouverte' && me === l.subId && x.occupant && !x.ticket) {
-      tools += '<form class="inline-form" data-form="ticket" data-match="' + mid + '" data-seat="' + esc(x.id) + '" data-recipient="' + esc(x.occupant) + '">' +
-        '<label>Billet (PDF ou image, 5 Mo max.) <input type="file" name="ticket" accept="application/pdf,image/jpeg,image/png" required></label>' +
-        '<label>Adresse Google de ' + esc(nameOf(x.occupant)) + ' <input type="email" name="email" required></label><button class="btn-small">Partager le billet</button></form>';
+    }
+    if (!DEMO && ph === 'ouverte' && me === l.subId && x.occupant) {
+      var deposited = ticketItems.some(function (item) { return item.match === st.match.id && item.seat === x.id && item.recipient === x.occupant; });
+      if (!personalTickets.active(me)) tools += '<small>Ouvre ton invitation personnelle pour déposer un billet.</small>';
+      else if (deposited) tools += '<small>Billet déposé pour ' + esc(nameOf(x.occupant)) + '</small>';
+      else tools += '<form class="inline-form" data-form="ticket" data-match="' + mid + '" data-seat="' + esc(x.id) + '" data-recipient="' + esc(x.occupant) + '">' +
+        '<label>Billet pour ' + esc(nameOf(x.occupant)) + ' (PDF ou image, 5 Mo max.) <input type="file" name="ticket" accept="application/pdf,image/jpeg,image/png" required></label>' +
+        '<button class="btn-small">Déposer le billet</button></form>';
     }
     var take = '';
     if (ph === 'ouverte' && !x.occupant && !x.refunded) {
@@ -738,10 +807,15 @@
     var t = e.target.closest('[data-act]');
     if (!t) return;
     var act = t.dataset.act;
+    if (act === 'download') {
+      t.disabled = true;
+      personalTickets.download({match:t.dataset.match, seat:t.dataset.seat}).catch(function (err) { toast(err.message, true); }).finally(function () { t.disabled = false; });
+      return;
+    }
     if (act === 'refresh') { load(false); return; }
     if (act === 'copy') { copyText(t.dataset.text); return; }
     if (act === 'pick') { setMe(t.dataset.id); return; }
-    if (act === 'logout') { me = null; localStorage.removeItem(KEY_ME); pickQuery = ''; location.hash = '#/'; render(); return; }
+    if (act === 'logout') { personalTickets.forget(); ticketItems = []; ticketLoaded = false; ticketError = ''; ticketRequest++; me = null; localStorage.removeItem(KEY_ME); pickQuery = ''; location.hash = '#/'; render(); return; }
     if (act === 'add-me') {
       var id = newId('i');
       send([{ type: 'addMember', id: id, name: pickQuery }], 'Bienvenue !').then(function (ok) { if (ok) setMe(id); });
@@ -794,15 +868,11 @@
     e.preventDefault();
     var kind = f.dataset.form;
     if (kind === 'ticket') {
-      var owner = me;
-      var action = { type: 'attachTicket', matchId: f.dataset.match, seatId: f.dataset.seat, target: f.dataset.recipient, by: owner };
-      var file = f.elements.ticket.files[0];
-      var email = f.elements.email.value.trim();
       var button = f.querySelector('button');
       button.disabled = true;
-      window.shareRedStarTicket(CFG.driveClientId, file, email, function (id) {
-        return send([Object.assign(action, { value: id })], 'Billet disponible.');
-      }).catch(function (err) { toast(err.message, true); }).finally(function () { button.disabled = false; });
+      personalTickets.upload(f.elements.ticket.files[0], { match: f.dataset.match, seat: f.dataset.seat, recipient: f.dataset.recipient })
+        .then(async function () { await refreshTickets(); render(); toast('Billet disponible dans « Mes billets ».'); })
+        .catch(function (error) { toast(error.message, true); }).finally(function () { button.disabled = false; });
       return;
     }
     var fd = new FormData(f);
@@ -843,7 +913,7 @@
     }
   });
 
-  window.addEventListener('hashchange', render);
+  window.addEventListener('hashchange', function () { render(); if (route().name === 'billets') refreshTickets(); });
   document.addEventListener('visibilitychange', function () { if (!document.hidden) load(true); });
   setInterval(function () {
     var a = document.activeElement;

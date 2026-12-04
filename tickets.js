@@ -1,53 +1,53 @@
-/* Le fichier reste dans le Drive de la personne qui le dépose. */
 (function () {
   'use strict';
-  if (window.REDSTAR_CONFIG.driveClientId) {
-    var script = document.createElement('script');
-    script.src = 'https://accounts.google.com/gsi/client';
-    script.async = true;
-    document.head.appendChild(script);
-  }
-
-  function authorize(clientId) {
-    return new Promise(function (resolve, reject) {
-      if (!window.google || !window.google.accounts || !window.google.accounts.oauth2) {
-        reject(new Error('Connexion à Google indisponible. Réessaie dans un instant.'));
-        return;
-      }
-      window.google.accounts.oauth2.initTokenClient({
-        client_id: clientId,
-        scope: 'https://www.googleapis.com/auth/drive.file',
-        callback: function (response) {
-          if (response.access_token) resolve(response.access_token);
-          else reject(new Error('Autorisation Google refusée.'));
-        },
-        error_callback: function () { reject(new Error('Connexion Google interrompue.')); }
-      }).requestAccessToken();
+  var key = 'redstar-personal-invitation';
+  var session;
+  try { session = JSON.parse(localStorage.getItem(key)); } catch (_) { session = null; }
+  async function request(ticketOp, fields, credentials) {
+    var response = await fetch(window.REDSTAR_CONFIG.apiUrl, {
+      method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(Object.assign({ticketOp: ticketOp}, fields, credentials || session))
     });
+    var result = await response.json();
+    if (!result.ok) throw new Error(result.error || 'Accès aux billets impossible.');
+    return result.data;
   }
-
-  window.shareRedStarTicket = async function (clientId, file, email, attach) {
-    if (!file || !file.size || file.size > 5000000 || !['application/pdf', 'image/jpeg', 'image/png'].includes(file.type)) {
-      throw new Error('Choisis un PDF, un JPEG ou un PNG de 5 Mo maximum.');
-    }
-    var token = await authorize(clientId);
-    async function request(url, method, body, type) {
-      var res = await fetch(url, { method: method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': type }, body: body });
-      if (!res.ok) throw new Error('Google Drive a refusé la demande (' + res.status + '). Vérifie le compte et l’adresse du destinataire.');
-      return res.json();
-    }
-    var boundary = 'redstar_' + crypto.randomUUID();
-    var body = new Blob(['--' + boundary + '\r\nContent-Type: application/json\r\n\r\n', JSON.stringify({name:file.name}),
-      '\r\n--' + boundary + '\r\nContent-Type: ' + file.type + '\r\n\r\n', file, '\r\n--' + boundary + '--\r\n']);
-    var created = await request('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', 'POST', body, 'multipart/related; boundary=' + boundary);
-    var url = 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(created.id);
-    try {
-      await request(url + '/permissions?sendNotificationEmail=false', 'POST', JSON.stringify({type:'user', role:'reader', emailAddress:email}), 'application/json');
-      if (!await attach(created.id)) throw new Error('Billet non associé. Actualise la liste avant de réessayer.');
-    } catch (error) {
-      try { await request(url, 'PATCH', JSON.stringify({trashed:true}), 'application/json'); }
-      catch (_) { throw new Error('Envoi interrompu. Vérifie le fichier et son partage dans ton Drive.'); }
-      throw error;
+  window.personalTickets = {
+    forget: function () { session = null; localStorage.removeItem(key); },
+    active: function (id) { return !!session && session.member === id; },
+    accept: async function (member, token) {
+      var credentials = {member: member, token: token};
+      var result = await request('verify', {}, credentials);
+      if (result.member !== member) throw new Error('Le serveur des invitations doit être mis à jour.');
+      localStorage.setItem(key, JSON.stringify(credentials));
+      session = credentials;
+    },
+    list: async function () {
+      var result = await request('list');
+      if (!Array.isArray(result.items)) throw new Error('Le serveur des invitations doit être mis à jour.');
+      return result.items;
+    },
+    upload: async function (file, fields) {
+      if (!file || !file.size || file.size > 5000000) throw new Error('Choisis un billet de 5 Mo maximum.');
+      var content = await new Promise(function (resolve, reject) {
+        var reader = new FileReader();
+        reader.onload = function () { resolve(reader.result.split(',')[1]); };
+        reader.onerror = function () { reject(new Error('Lecture du fichier impossible.')); };
+        reader.readAsDataURL(file);
+      });
+      var result = await request('upload', Object.assign({}, fields, {type:file.type, content:content}));
+      if (!result.available) throw new Error('Le serveur des invitations doit être mis à jour.');
+    },
+    download: async function (fields) {
+      var result = await request('download', fields);
+      var bytes = Uint8Array.from(atob(result.content), function (c) { return c.charCodeAt(0); });
+      var link = document.createElement('a');
+      link.href = URL.createObjectURL(new Blob([bytes], {type: result.type}));
+      link.download = 'Billet-Red-Star-' + fields.match + '.' + ({'application/pdf':'pdf','image/png':'png','image/jpeg':'jpg'}[result.type]);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(function () { URL.revokeObjectURL(link.href); }, 60000);
     }
   };
 })();
